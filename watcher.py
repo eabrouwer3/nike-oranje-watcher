@@ -1,30 +1,24 @@
 #!/usr/bin/env python3
 """
-Nike jersey stock watcher (single product, single size).
+Nike jersey stock watcher — multi-target, size-aware, Resend email alerts.
 
-Why it's built this way
------------------------
-Nike's storefront page (www.nike.com/t/...) returns 200 even from a datacenter
-IP like Railway, and embeds a JSON island (__NEXT_DATA__) with an authoritative
-COLORWAY-level status flag: `selectedProduct.statusModifier`. When the kit is
-gone it reads OUT_OF_STOCK_SEARCHABLE; when it returns, that flag clears.
+The truth problem (read this)
+-----------------------------
+Nike's storefront page embeds a STYLE-level flag (selectedProduct.statusModifier:
+OUT_OF_STOCK_SEARCHABLE vs BUYABLE_BUY). For "Nike By You" custom jerseys this
+flag LIES about your specific size: a style can read BUYABLE_BUY while your
+Medium is gone. The only per-size truth is Nike's GTIN availability API
+(api.nike.com/deliver/available_gtins/v2), which is Akamai-blocked (403) from
+datacenter IPs but works from a residential IP or through a residential proxy.
 
-Nike's SIZE-level availability API (api.nike.com/deliver/available_gtins) is
-Akamai-walled and returns 403 from datacenter IPs, so we can't get true
-per-size stock from Railway without a residential proxy. Therefore:
+So:
+  * size API reachable (residential IP, or PROXY_URL set, or ALWAYS_TRY_API=1
+    from a residential host) -> we use TRUE per-size availability. Trustworthy.
+  * size API blocked (bare datacenter / Railway) -> we fall back to the style
+    flag and label the alert UNVERIFIED. Treat it as "go look", not "M is back".
 
-  * Default (no proxy): we watch the colorway flag. This fires when the kit
-    restocks in ANY size. That's an early warning, not a Medium guarantee —
-    when it pings, open the link and check that M is the size that's back.
-  * If you set PROXY_URL (a residential proxy): we additionally hit the
-    GTIN availability API for your exact size and use that as the authoritative
-    signal, falling back to the colorway flag if the API call fails.
-
-Run
----
-  python watcher.py --test-notify   # verify notifications
-  python watcher.py --once          # one pass, prints result
-  python watcher.py                 # loop every POLL_INTERVAL seconds
+A seed-on-first-run guard means a target that is already BUYABLE_BUY at startup
+(the Stadium) records a baseline silently and only alerts on a later CHANGE.
 """
 
 from __future__ import annotations
@@ -42,132 +36,139 @@ from pathlib import Path
 import requests
 
 # --------------------------------------------------------------------------- #
-# Config (all overridable via Railway environment variables)
+# Targets — your two exact URLs. Override with PRODUCT_URL to watch one custom
+# URL instead. GTIN is auto-read from the page each run; the baked value is only
+# a fallback if parsing the size list fails.
 # --------------------------------------------------------------------------- #
 
-PRODUCT_URL = os.environ.get(
-    "PRODUCT_URL",
-    "https://www.nike.com/t/netherlands-national-team-2026-match-home-mens-aero-fit-soccer-jersey-7RGW9aLk",
-)
-SIZE = os.environ.get("SIZE", "M")                       # men's medium
-POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "300"))   # 5 minutes
-JITTER = int(os.environ.get("JITTER", "30"))             # +/- seconds of noise
+DEFAULT_TARGETS = [
+    {
+        "key": "match_authentic_custom",
+        "label": "Match AUTHENTIC custom (primary)",
+        "url": "https://www.nike.com/t/netherlands-2026-27-match-home-mens-aero-fit-soccer-authentic-custom-jersey-by-you-7RGW9aLk/NN203948230-CUS",
+        "gtin_fallback": "00191447995063",
+    },
+    {
+        "key": "stadium_replica_custom",
+        "label": "Stadium REPLICA custom (backup)",
+        "url": "https://www.nike.com/t/netherlands-2026-stadium-home-mens-dri-fit-soccer-replica-jersey-custom-jersey-by-you-3FCEyhL8/NN203948239-CUS",
+        "gtin_fallback": "00191447995124",
+    },
+]
+
+SIZE = os.environ.get("SIZE", "M")
+POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "300"))
+JITTER = int(os.environ.get("JITTER", "30"))
 REMIND_EVERY_HOURS = float(os.environ.get("REMIND_EVERY_HOURS", "6"))
 STATE_FILE = Path(os.environ.get("STATE_FILE", "jersey_state.json"))
-PROXY_URL = os.environ.get("PROXY_URL")                  # optional residential proxy
-ALWAYS_TRY_API = os.environ.get("ALWAYS_TRY_API") == "1" # try size API even w/o proxy
+PROXY_URL = os.environ.get("PROXY_URL")
+ALWAYS_TRY_API = os.environ.get("ALWAYS_TRY_API") == "1"
 
 OOS_TOKEN = "OUT_OF_STOCK"
 
 HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-    ),
+    "User-Agent": ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"),
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
 }
 API_HEADERS = {
     "User-Agent": HEADERS["User-Agent"],
     "Accept": "application/json",
+    "Accept-Language": "en-US,en;q=0.9",
     "nike-api-caller-id": "nike:dotcom:browse:wall.client:2.0",
 }
 
 
+def targets() -> list[dict]:
+    one = os.environ.get("PRODUCT_URL")
+    if one:
+        return [{"key": "custom", "label": "watched jersey", "url": one, "gtin_fallback": None}]
+    return DEFAULT_TARGETS
+
+
 # --------------------------------------------------------------------------- #
-# Parsing the storefront page
+# Parsing + checks
 # --------------------------------------------------------------------------- #
 
 
 def parse_pdp(html: str) -> dict | None:
-    """Return {colorway_in_stock, size_gtin, price, title} or None if unparseable."""
-    m = re.search(
-        r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>',
-        html, re.S,
-    )
+    m = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', html, re.S)
     if not m:
         return None
     try:
-        data = json.loads(m.group(1))
-        sp = data["props"]["pageProps"]["selectedProduct"]
+        sp = json.loads(m.group(1))["props"]["pageProps"]["selectedProduct"]
     except (json.JSONDecodeError, KeyError, TypeError):
         return None
-
-    status = sp.get("statusModifier") or ""
-    colorway_in_stock = OOS_TOKEN not in status.upper()
-
-    size_gtin = None
+    status = (sp.get("statusModifier") or "").upper()
+    gtin = None
     for s in sp.get("sizes", []):
         if (s.get("label") or "").upper() == SIZE.upper():
-            gtins = s.get("gtins") or []
-            if gtins:
-                size_gtin = gtins[0].get("gtin")
+            g = s.get("gtins") or []
+            gtin = g[0].get("gtin") if g else None
             break
-
-    price = (sp.get("prices") or {}).get("currentPrice")
-    title = sp.get("productInfo", {}).get("title") if isinstance(sp.get("productInfo"), dict) else None
     return {
-        "colorway_in_stock": colorway_in_stock,
-        "size_gtin": size_gtin,
-        "price": price,
-        "title": title or "Netherlands Match jersey",
+        "style_buyable": OOS_TOKEN not in status,   # style-level flag (can lie per-size)
+        "status_raw": status or "(none)",
+        "size_gtin": gtin,
+        "price": (sp.get("prices") or {}).get("currentPrice"),
+        "title": (sp.get("productInfo") or {}).get("title") if isinstance(sp.get("productInfo"), dict) else None,
     }
 
 
-def check_size_api(gtin: str) -> bool | None:
-    """Authoritative per-size check. Returns True/False, or None if blocked/failed.
-
-    Only useful through a residential PROXY_URL; from a bare datacenter IP Nike
-    returns 403 (Access Denied) and we return None to fall back to the colorway
-    signal.
-    """
+def check_size_api(gtin: str | None) -> bool | None:
+    """TRUE per-size availability via Nike v2 GTIN API. None if blocked/failed."""
     if not gtin:
         return None
     proxies = {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None
-    url = (
-        "https://api.nike.com/deliver/available_gtins/v3/"
-        f"?filter=marketplace(US)&filter=language(en)&filter=gtins({gtin})"
-    )
+    url = ("https://api.nike.com/deliver/available_gtins/v2/"
+           f"?filter=marketplace(US)&filter=language(en)&filter=gtins({gtin})")
     try:
         r = requests.get(url, headers=API_HEADERS, proxies=proxies, timeout=20)
         if r.status_code != 200:
             return None
-        objs = r.json().get("objects", [])
-        for o in objs:
+        for o in r.json().get("objects", []):
             if o.get("gtin") == gtin:
                 return bool(o.get("available"))
-        return None
     except (requests.RequestException, ValueError):
         return None
+    return None
 
 
 # --------------------------------------------------------------------------- #
-# Notifications
+# Notifications (Resend primary; optional extras)
 # --------------------------------------------------------------------------- #
 
 
 def notify(title: str, body: str, click: str | None = None) -> None:
     sent = []
-
-    topic = os.environ.get("NTFY_TOPIC")
-    if topic:
-        base = os.environ.get("NTFY_SERVER", "https://ntfy.sh")
-        h = {"Title": title, "Priority": "urgent", "Tags": "soccer,fire"}
-        if click:
-            h["Click"] = click
-        try:
-            requests.post(f"{base}/{topic}", data=body.encode(), headers=h, timeout=15)
-            sent.append("ntfy")
-        except requests.RequestException as e:
-            print(f"[notify] ntfy failed: {e}", file=sys.stderr)
+    rk = os.environ.get("RESEND_API_KEY")
+    if rk:
+        sender = os.environ.get("RESEND_FROM", "Oranje Watch <onboarding@resend.dev>")
+        to = [t.strip() for t in os.environ.get("RESEND_TO", "").split(",") if t.strip()]
+        if not to:
+            print("[notify] RESEND_API_KEY set but RESEND_TO is empty", file=sys.stderr)
+        else:
+            link = f'<p><a href="{click}">{click}</a></p>' if click else ""
+            try:
+                rr = requests.post("https://api.resend.com/emails",
+                    headers={"Authorization": f"Bearer {rk}", "Content-Type": "application/json"},
+                    json={"from": sender, "to": to, "subject": title,
+                          "html": f"<p>{body}</p>{link}",
+                          "text": body + (f"\n\n{click}" if click else "")}, timeout=15)
+                if rr.status_code in (200, 201):
+                    sent.append("resend")
+                else:
+                    print(f"[notify] resend HTTP {rr.status_code}: {rr.text[:300]}", file=sys.stderr)
+            except requests.RequestException as e:
+                print(f"[notify] resend failed: {e}", file=sys.stderr)
 
     pk, pu = os.environ.get("PUSHOVER_TOKEN"), os.environ.get("PUSHOVER_USER")
     if pk and pu:
         try:
             requests.post("https://api.pushover.net/1/messages.json",
-                          data={"token": pk, "user": pu, "title": title,
-                                "message": body, "priority": 1, "url": click or ""},
-                          timeout=15)
+                data={"token": pk, "user": pu, "title": title, "message": body,
+                      "priority": 1, "url": click or ""}, timeout=15)
             sent.append("pushover")
         except requests.RequestException as e:
             print(f"[notify] pushover failed: {e}", file=sys.stderr)
@@ -177,8 +178,7 @@ def notify(title: str, body: str, click: str | None = None) -> None:
         try:
             text = f"*{title}*\n{body}" + (f"\n{click}" if click else "")
             requests.post(f"https://api.telegram.org/bot{tt}/sendMessage",
-                          data={"chat_id": tc, "text": text, "parse_mode": "Markdown"},
-                          timeout=15)
+                data={"chat_id": tc, "text": text, "parse_mode": "Markdown"}, timeout=15)
             sent.append("telegram")
         except requests.RequestException as e:
             print(f"[notify] telegram failed: {e}", file=sys.stderr)
@@ -197,15 +197,13 @@ def notify(title: str, body: str, click: str | None = None) -> None:
         except Exception as e:  # noqa: BLE001
             print(f"[notify] email failed: {e}", file=sys.stderr)
 
-    if sent:
-        print(f"[notify] sent via {', '.join(sent)}: {title}")
-    else:
-        print(f"[notify] NO CHANNEL CONFIGURED. Would have sent: {title} | {body}",
-              file=sys.stderr)
+    print(f"[notify] sent via {', '.join(sent)}: {title}" if sent
+          else f"[notify] NO CHANNEL CONFIGURED. Would send: {title} | {body}",
+          file=sys.stderr if not sent else sys.stdout)
 
 
 # --------------------------------------------------------------------------- #
-# State + main loop
+# State + loop
 # --------------------------------------------------------------------------- #
 
 
@@ -225,69 +223,68 @@ def save_state(state: dict) -> None:
         print(f"[state] could not persist: {e}", file=sys.stderr)
 
 
-def run_once(state: dict) -> None:
+def check_target(t: dict, state: dict) -> None:
     now = time.time()
+    st = state.setdefault(t["key"], {})
     try:
-        r = requests.get(PRODUCT_URL, headers=HEADERS, timeout=25)
+        r = requests.get(t["url"], headers=HEADERS, timeout=25)
     except requests.RequestException as e:
-        print(f"[fetch] error: {e}", file=sys.stderr)
+        print(f"[{t['key']}] fetch error: {e}", file=sys.stderr)
         return
 
     if r.status_code in (403, 429):
-        print(f"[fetch] BLOCKED {r.status_code} — datacenter IP wall. Consider PROXY_URL.")
-        # warn once so you know the watcher is effectively blind
-        if not state.get("warned_blocked"):
-            notify("⚠️ Jersey watcher blocked",
-                   f"Nike returned {r.status_code}. The watcher can't see stock until "
-                   f"you add a PROXY_URL. (This message sends once.)", PRODUCT_URL)
-            state["warned_blocked"] = True
-            save_state(state)
+        print(f"[{t['key']}] BLOCKED {r.status_code}")
         return
     if r.status_code != 200:
-        print(f"[fetch] HTTP {r.status_code}")
+        print(f"[{t['key']}] HTTP {r.status_code}")
         return
-    state.pop("warned_blocked", None)
 
     info = parse_pdp(r.text)
     if not info:
-        print("[parse] could not read product JSON (page layout may have changed)")
+        print(f"[{t['key']}] could not parse product JSON")
         return
 
-    # Prefer authoritative size-level signal when available; else colorway flag.
-    size_result = None
-    if PROXY_URL or ALWAYS_TRY_API:
-        size_result = check_size_api(info["size_gtin"])
+    gtin = info["size_gtin"] or t.get("gtin_fallback")
+    size_truth = check_size_api(gtin) if (PROXY_URL or ALWAYS_TRY_API) else None
 
-    if size_result is not None:
-        in_stock = size_result
-        basis = f"size {SIZE} (API)"
+    if size_truth is not None:
+        in_stock, verified, basis = size_truth, True, f"size {SIZE} API"
     else:
-        in_stock = info["colorway_in_stock"]
-        basis = "colorway (page flag)"
+        in_stock, verified, basis = info["style_buyable"], False, f"style flag {info['status_raw']}"
 
-    print(f"[check] in_stock={in_stock} via {basis} | "
-          f"gtin={info['size_gtin']} price=${info['price']}")
+    print(f"[{t['key']}] in_stock={in_stock} verified={verified} via {basis} "
+          f"gtin={gtin} price=${info['price']}")
 
-    prev_in = state.get("in_stock", False)
-    last_alert = state.get("last_alert", 0)
+    # Seed on first sight: record baseline, never alert on the very first observation.
+    if "in_stock" not in st:
+        st.update(in_stock=in_stock, seeded_at=now, last_status=basis)
+        save_state(state)
+        return
 
+    prev_in = st.get("in_stock", False)
+    last_alert = st.get("last_alert", 0)
     if in_stock:
         transitioned = not prev_in
-        stale = REMIND_EVERY_HOURS > 0 and (now - last_alert) > REMIND_EVERY_HOURS * 3600
+        stale = (REMIND_EVERY_HOURS > 0 and last_alert > 0
+                 and (now - last_alert) > REMIND_EVERY_HOURS * 3600)
         if transitioned or stale:
-            qualifier = "" if "API" in basis else " (any size — verify M!)"
+            tag = "" if verified else "  ⚠️ UNVERIFIED (style flag — confirm Medium yourself)"
             notify(
-                title=f"🟠 Oranje back in stock{qualifier}",
-                body=f"{info['title']} — ${info['price']}. Basis: {basis}. GO.",
-                click=PRODUCT_URL,
+                title=f"🟠 {t['label']}: {SIZE} {'AVAILABLE' if verified else 'maybe available'}",
+                body=(f"{t['label']} — Netherlands {SIZE}, ${info['price']}.\n"
+                      f"Signal: {basis}.{tag}\nGO build & check out."),
+                click=t["url"],
             )
-            state["last_alert"] = now
-        state["in_stock"] = True
-    else:
-        state["in_stock"] = False
-
-    state["last_check"] = now
+            st["last_alert"] = now
+    st["in_stock"] = in_stock
+    st["last_status"] = basis
+    st["last_check"] = now
     save_state(state)
+
+
+def run_once(state: dict) -> None:
+    for t in targets():
+        check_target(t, state)
 
 
 def main() -> None:
@@ -295,22 +292,19 @@ def main() -> None:
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--test-notify", action="store_true")
     args = ap.parse_args()
-
     if args.test_notify:
-        notify("🟠 Test", "Jersey watcher notifications are working.", PRODUCT_URL)
+        notify("🟠 Test", "Jersey watcher notifications are working.", DEFAULT_TARGETS[0]["url"])
         return
-
     state = load_state()
     if args.once:
         run_once(state)
         return
-
-    print(f"Watching {PRODUCT_URL}\n  size={SIZE} interval={POLL_INTERVAL}s "
-          f"proxy={'yes' if PROXY_URL else 'no'}")
+    print(f"Watching {len(targets())} target(s), size={SIZE}, interval={POLL_INTERVAL}s, "
+          f"size-API={'on' if (PROXY_URL or ALWAYS_TRY_API) else 'off (style-flag fallback)'}")
     while True:
         try:
             run_once(state)
-        except Exception as e:  # noqa: BLE001 — never let the loop die
+        except Exception as e:  # noqa: BLE001
             print(f"[loop] unexpected: {e}", file=sys.stderr)
         time.sleep(POLL_INTERVAL + random.randint(-JITTER, JITTER))
 
